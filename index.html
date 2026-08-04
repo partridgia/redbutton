@@ -326,7 +326,7 @@ function runMessageSequence(assetName, tokenIdLabel){
         '<a href="https://www.transient.xyz/@citizenstrategy" target="_blank" rel="noopener">HERE</a>';
       statusEl.className = 'status ok';
     }
-  }, 6000);
+  }, 8000);
 }
 
 pressBtn.addEventListener('click', async () => {
@@ -345,7 +345,7 @@ pressBtn.addEventListener('click', async () => {
   }
 
   hasRun = true;
-  setStatus('CITIZEN, STAND BY…', 'scanning');
+  setStatus('BUTTON PRESSED, PROCEEDING WITH PURGE…', 'scanning');
 
   let balances;
   try {
