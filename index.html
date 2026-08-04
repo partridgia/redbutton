@@ -66,16 +66,17 @@
   h1{
     position:fixed;
     left:50%;
-    bottom:calc(50% + 110px);
+    top:calc(20vh + 28px);
     transform:translateX(-50%);
     width:92%;
     max-width:480px;
     font-family:'Bajern','VT323',monospace;
-    font-size:clamp(28px,6vw,38px);
-    letter-spacing:0.01em;
+    font-weight:400;
+    font-size:clamp(18px,4vw,22px);
+    letter-spacing:0.02em;
     text-transform:uppercase;
     text-align:center;
-    line-height:1.3;
+    line-height:1.4;
     margin:0;
   }
   .press-btn{
@@ -131,24 +132,21 @@
   .status{
     position:fixed;
     left:50%;
-    top:calc(50% + 110px);
+    bottom:calc(20vh + 28px);
     transform:translateX(-50%);
     width:92%;
     max-width:480px;
     font-family:'Bajern','VT323',monospace;
-    font-size:clamp(28px,6vw,38px);
-    letter-spacing:0.01em;
+    font-weight:400;
+    font-size:clamp(18px,4vw,22px);
+    letter-spacing:0.02em;
     text-transform:uppercase;
     text-align:center;
-    line-height:1.3;
+    line-height:1.4;
     min-height:1em;
   }
   .status.err{
     color:var(--red);
-    font-size:15px;
-    letter-spacing:0.02em;
-    text-transform:none;
-    line-height:1.4;
   }
   .status.ok{color:var(--ink);}
   .status.scanning{
@@ -190,10 +188,12 @@ const ASSETS = [
   { name: "EVADER",  contract: "0x075f90ff6b89a1c164fb352bebd0a16f55804ca2" }
 ];
 
-// Standard 4-byte function selectors - no ABI library needed for two
+// Standard 4-byte function selectors - no ABI library needed for these
 // simple read calls.
-const SELECTOR_BALANCE_OF = "70a08231";           // balanceOf(address)
+const SELECTOR_BALANCE_OF = "70a08231";              // balanceOf(address)
 const SELECTOR_TOKEN_OF_OWNER_BY_INDEX = "2f745c59"; // tokenOfOwnerByIndex(address,uint256)
+const SELECTOR_OWNER_OF = "6352211e";                // ownerOf(uint256)
+const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
 const pressBtn = document.getElementById('pressBtn');
 const statusEl = document.getElementById('status');
@@ -208,6 +208,9 @@ function padAddress(address){
 }
 function padUint(n){
   return n.toString(16).padStart(64, '0');
+}
+function topicToAddress(topic){
+  return '0x' + topic.slice(-40);
 }
 
 // Raw eth_call straight through the wallet's own provider - no ethers.js,
@@ -231,9 +234,9 @@ async function getBalance(contractAddr, owner){
   }
 }
 
-// Optional Enumerable extension - not guaranteed on every contract, so a
-// failure here just means we omit the token number from the message.
-async function getFirstTokenId(contractAddr, owner){
+// Primary: the optional Enumerable extension - fast, one call, but not
+// every contract implements it.
+async function getTokenIdViaEnumerable(contractAddr, owner){
   try {
     const data = '0x' + SELECTOR_TOKEN_OF_OWNER_BY_INDEX + padAddress(owner) + padUint(0);
     const id = await ethCall(contractAddr, data);
@@ -242,6 +245,55 @@ async function getFirstTokenId(contractAddr, owner){
     return null;
   }
 }
+
+// Fallback: reconstruct ownership from Transfer event history, since this
+// only runs for the single contract we already know the wallet holds a
+// token in (not all three), it stays fast even scanning full history.
+async function getTokenIdViaLogs(contractAddr, owner){
+  try {
+    const latestHex = await window.ethereum.request({ method: 'eth_blockNumber' });
+    const latest = parseInt(latestHex, 16);
+    const CHUNK = 500000;
+    const candidateIds = new Set();
+    for (let from = 0; from <= latest; from += CHUNK){
+      const to = Math.min(from + CHUNK - 1, latest);
+      try {
+        const logs = await window.ethereum.request({
+          method: 'eth_getLogs',
+          params: [{
+            fromBlock: '0x' + from.toString(16),
+            toBlock: '0x' + to.toString(16),
+            address: contractAddr,
+            topics: [TRANSFER_TOPIC, null, '0x' + padAddress(owner)]
+          }]
+        });
+        logs.forEach(l => candidateIds.add(BigInt(l.topics[3]).toString()));
+      } catch (err) {
+        // window rejected by provider (range cap) - skip it
+      }
+    }
+    for (const id of candidateIds){
+      try {
+        const data = '0x' + SELECTOR_OWNER_OF + padUint(BigInt(id));
+        const ownerResult = await window.ethereum.request({
+          method: 'eth_call',
+          params: [{ to: contractAddr, data }, 'latest']
+        });
+        if (topicToAddress(ownerResult).toLowerCase() === owner.toLowerCase()) return id;
+      } catch (err) { /* token may have been burned/moved on - skip */ }
+    }
+    return null;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function getFirstTokenId(contractAddr, owner){
+  const viaEnumerable = await getTokenIdViaEnumerable(contractAddr, owner);
+  if (viaEnumerable !== null) return viaEnumerable;
+  return await getTokenIdViaLogs(contractAddr, owner);
+}
+
 
 pressBtn.addEventListener('click', async () => {
   if (hasRun) return;
