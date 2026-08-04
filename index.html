@@ -514,8 +514,7 @@ async function runDetection(){
     );
     const alertMsg = 'ALERT: ' + matched.map(m => m.name + ' FOUND').join('. ') + '.';
     runMessageSequence([
-      alertMsg,
-      'INSTRUCTIONS BREACHED',
+      alertMsg + '\nINSTRUCTIONS BREACHED',
       'YOUR ADDRESS HAS BEEN NOTED'
     ]);
     return;
