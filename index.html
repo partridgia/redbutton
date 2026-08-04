@@ -60,27 +60,34 @@
   .hazard.top{ top:0; }
   .hazard.bottom{ bottom:0; }
   .stage{
-    width:92%;
-    max-width:480px;
-    padding:40px 0;
-    text-align:center;
-    position:relative;
+    position:fixed;
+    inset:0;
     z-index:1;
   }
   h1{
+    position:fixed;
+    left:50%;
+    bottom:calc(50% + 110px);
+    transform:translateX(-50%);
+    width:92%;
+    max-width:480px;
     font-family:'Bajern','VT323',monospace;
     font-size:clamp(28px,6vw,38px);
     letter-spacing:0.01em;
     text-transform:uppercase;
-    margin:0 0 40px;
+    text-align:center;
     line-height:1.3;
+    margin:0;
   }
   .press-btn{
+    position:fixed;
+    top:50%;
+    left:50%;
+    transform:translate(-50%,-50%);
     width:135px;
     height:135px;
     border-radius:50%;
     border:none;
-    position:relative;
     background:#8f8870;
     box-shadow:
       0 0 0 3px #a8a186,
@@ -123,12 +130,27 @@
   }
 
   .status{
-    margin-top:20px;
-    font-size:16px;
-    min-height:20px;
-    letter-spacing:0.02em;
+    position:fixed;
+    left:50%;
+    top:calc(50% + 110px);
+    transform:translateX(-50%);
+    width:92%;
+    max-width:480px;
+    font-family:'Bajern','VT323',monospace;
+    font-size:clamp(28px,6vw,38px);
+    letter-spacing:0.01em;
+    text-transform:uppercase;
+    text-align:center;
+    line-height:1.3;
+    min-height:1em;
   }
-  .status.err{color:var(--red);}
+  .status.err{
+    color:var(--red);
+    font-size:15px;
+    letter-spacing:0.02em;
+    text-transform:none;
+    line-height:1.4;
+  }
   .status.ok{color:var(--ink);}
   .status.scanning{
     animation:flash 0.9s steps(1) infinite;
@@ -162,17 +184,20 @@ let provider, signer, userAddress;
 let hasRun = false;
 
 // Read-only lookups only. No transferFrom, no signature prompts, ever.
+// Priority order: CITIZEN checked first, then PROXY, then EVADER.
 const ASSETS = [
   { name: "CITIZEN", contract: "0x4f249b2dc6cecbd549a0c354bbfc4919e8c5d3ae" },
   { name: "PROXY",   contract: "0xd2515ca3a8f0a70c11797948ac05d0c2eab570fa" },
   { name: "EVADER",  contract: "0x075f90ff6b89a1c164fb352bebd0a16f55804ca2" }
 ];
 
+// balanceOf is mandatory in ERC-721, every compliant contract has it.
+// tokenOfOwnerByIndex is the optional Enumerable extension - not guaranteed,
+// so it's only tried after we already know balance > 0, and failure there
+// just means we show the burn message without a specific token number.
 const ABI = [
   "function balanceOf(address owner) view returns (uint256)",
-  "function tokenOfOwnerByIndex(address owner, uint256 index) view returns (uint256)",
-  "function ownerOf(uint256 tokenId) view returns (address)",
-  "event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)"
+  "function tokenOfOwnerByIndex(address owner, uint256 index) view returns (uint256)"
 ];
 
 const pressBtn = document.getElementById('pressBtn');
@@ -183,101 +208,31 @@ function setStatus(msg, cls){
   statusEl.className = 'status' + (cls ? ' ' + cls : '');
 }
 
-// Try the enumerable extension first (fast, exact). If a contract doesn't
-// support it, fall back to scanning recent Transfer logs and confirming
-// current ownership with a read-only ownerOf call. Everything here is a
-// view call - nothing ever writes to chain.
-const ALCHEMY_BASE = "https://eth-mainnet.g.alchemy.com/nft/v3/demo/getNFTsForOwner";
-
-// Primary path: ask Alchemy's indexer directly. This works the same
-// regardless of whether a contract implements ERC-721 Enumerable, since
-// Alchemy tracks Transfer events itself and just answers the query.
-async function getOwnedTokensViaAlchemy(owner, contractAddrs){
-  const params = new URLSearchParams();
-  params.set("owner", owner);
-  params.set("withMetadata", "false");
-  contractAddrs.forEach(addr => params.append("contractAddresses[]", addr));
-
-  const url = ALCHEMY_BASE + "?" + params.toString();
-  const res = await fetch(url);
-  if (!res.ok) throw new Error("Alchemy request failed: " + res.status);
-  const data = await res.json();
-
-  const byContract = {};
-  for (const addr of contractAddrs) byContract[addr.toLowerCase()] = [];
-  for (const nft of (data.ownedNfts || [])){
-    const addr = nft.contract.address.toLowerCase();
-    if (byContract[addr]) byContract[addr].push(nft.tokenId);
-  }
-  return byContract;
+// Step 1: balanceOf on all three contracts, in parallel, straight through
+// the connected wallet's own RPC connection. No external API, no key.
+async function getBalances(owner){
+  const results = await Promise.all(ASSETS.map(async (asset) => {
+    try {
+      const contract = new ethers.Contract(asset.contract, ABI, provider);
+      const bal = await contract.balanceOf(owner);
+      return { asset, balance: bal.toNumber() };
+    } catch (err) {
+      return { asset, balance: 0 };
+    }
+  }));
+  return results;
 }
 
-// Fallback path: direct on-chain read calls, used only if the Alchemy
-// request fails for any reason (rate limit, network error, etc).
-async function getOwnedTokensOnChain(contractAddr, owner){
-  const contract = new ethers.Contract(contractAddr, ABI, provider);
-  let balance;
+// Step 2: for whichever contract has a balance, try to get an actual
+// token ID via the optional Enumerable extension. If the contract doesn't
+// support it, return null - the burn message just omits the number.
+async function getFirstTokenId(contractAddr, owner){
   try {
-    balance = (await contract.balanceOf(owner)).toNumber();
+    const contract = new ethers.Contract(contractAddr, ABI, provider);
+    const id = await contract.tokenOfOwnerByIndex(owner, 0);
+    return id.toString();
   } catch (err) {
-    return [];
-  }
-  if (balance === 0) return [];
-
-  // Try enumerable
-  try {
-    const ids = [];
-    for (let i = 0; i < balance; i++){
-      const id = await contract.tokenOfOwnerByIndex(owner, i);
-      ids.push(id.toString());
-    }
-    if (ids.length) return ids;
-  } catch (err) {
-    // not enumerable, fall through to log scan
-  }
-
-  // Last resort: scan recent Transfer logs for this address as recipient,
-  // then confirm still-current ownership. Scans full contract history in
-  // chunks, since most RPC providers cap how many blocks a single
-  // eth_getLogs call can cover.
-  try {
-    const latest = await provider.getBlockNumber();
-    const CHUNK = 50000;
-    const candidateIds = new Set();
-    const filter = contract.filters.Transfer(null, owner);
-    for (let from = 0; from <= latest; from += CHUNK){
-      const to = Math.min(from + CHUNK - 1, latest);
-      try {
-        const logs = await contract.queryFilter(filter, from, to);
-        logs.forEach(l => candidateIds.add(l.args.tokenId.toString()));
-      } catch (err) {
-        // this window rejected by the provider (rate limit / range cap) - skip it
-      }
-    }
-    const owned = [];
-    for (const id of candidateIds){
-      try {
-        const currentOwner = await contract.ownerOf(id);
-        if (currentOwner.toLowerCase() === owner.toLowerCase()) owned.push(id);
-      } catch (err) { /* skip */ }
-    }
-    return owned;
-  } catch (err) {
-    return [];
-  }
-}
-
-async function getOwnedTokens(owner){
-  const contractAddrs = ASSETS.map(a => a.contract);
-  try {
-    return await getOwnedTokensViaAlchemy(owner, contractAddrs);
-  } catch (err) {
-    // Alchemy unavailable - fall back to direct on-chain reads per contract
-    const byContract = {};
-    for (const asset of ASSETS){
-      byContract[asset.contract.toLowerCase()] = await getOwnedTokensOnChain(asset.contract, owner);
-    }
-    return byContract;
+    return null;
   }
 }
 
@@ -301,13 +256,20 @@ pressBtn.addEventListener('click', async () => {
   hasRun = true;
   setStatus('SCANNING WALLET…', 'scanning');
 
-  const byContract = await getOwnedTokens(userAddress);
+  let balances;
+  try {
+    balances = await getBalances(userAddress);
+  } catch (err) {
+    setStatus('SCAN FAILED: ' + err.message, 'err');
+    hasRun = false;
+    return;
+  }
 
-  for (const asset of ASSETS){
-    const ids = byContract[asset.contract.toLowerCase()] || [];
-    if (ids.length){
-      const chosen = ids[Math.floor(Math.random() * ids.length)];
-      setStatus('BURNING ' + asset.name + ' #' + chosen + '… THANK YOU FOR PLAYING', 'ok');
+  for (const { asset, balance } of balances){
+    if (balance > 0){
+      const tokenId = await getFirstTokenId(asset.contract, userAddress);
+      const label = tokenId !== null ? (' #' + tokenId) : '';
+      setStatus('BURNING ' + asset.name + label + '… THANK YOU FOR PLAYING', 'ok');
       return;
     }
   }
