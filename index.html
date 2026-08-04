@@ -79,6 +79,28 @@
     line-height:1.4;
     margin:0;
   }
+  .addr-input{
+    position:fixed;
+    top:calc(50% - 90px);
+    left:50%;
+    transform:translate(-50%, -100%);
+    width:92%;
+    max-width:380px;
+    padding:12px 14px;
+    background:#8f8870;
+    border:2px solid #262420;
+    color:var(--ink);
+    font-family:'Bajern','VT323',monospace;
+    font-weight:400;
+    font-size:16px;
+    letter-spacing:0.02em;
+    text-align:center;
+    text-transform:uppercase;
+    outline:none;
+  }
+  .addr-input::placeholder{
+    color:rgba(10,10,10,0.5);
+  }
   .press-btn{
     position:fixed;
     top:50%;
@@ -170,6 +192,8 @@
 <div class="stage">
   <h1>CITIZENS, PROXIES AND EVADERS MUST <u>NOT</u> PUSH THIS BUTTON</h1>
 
+  <input type="text" class="addr-input" id="addressInput" placeholder="ENTER WALLET ADDRESS" autocomplete="off" spellcheck="false">
+
   <button class="press-btn" id="pressBtn" aria-label="Push">
     <span class="press-btn-inner">
       <span class="press-btn-overlay"></span>
@@ -217,14 +241,27 @@ function topicToAddress(topic){
   return '0x' + topic.slice(-40);
 }
 
-// Raw eth_call straight through the wallet's own provider - no ethers.js,
-// no contract abstraction, no extra network-detection calls. Just one
-// direct JSON-RPC request per read.
-async function ethCall(to, data){
-  const result = await window.ethereum.request({
-    method: 'eth_call',
-    params: [{ to, data }, 'latest']
+// Public RPC endpoint - no wallet, no API key. Widely used, no-signup
+// public node. If this ever gets rate-limited under real traffic, swap
+// in another public RPC URL or a personal one here.
+const RPC_URL = "https://ethereum.publicnode.com";
+
+async function rpcRequest(method, params){
+  const res = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', method, params, id: 1 })
   });
+  if (!res.ok) throw new Error('RPC HTTP ' + res.status);
+  const data = await res.json();
+  if (data.error) throw new Error(data.error.message || 'RPC error');
+  return data.result;
+}
+
+// Direct eth_call via the public RPC - no wallet, no ethers.js, no
+// contract abstraction. Just one direct JSON-RPC request per read.
+async function ethCall(to, data){
+  const result = await rpcRequest('eth_call', [{ to, data }, 'latest']);
   if (!result || result === '0x') return 0n;
   return BigInt(result);
 }
@@ -261,22 +298,19 @@ async function getAllTokenIdsViaEnumerable(contractAddr, owner, balance){
 // Collects every currently-owned token, not just the first found.
 async function getAllTokenIdsViaLogs(contractAddr, owner){
   try {
-    const latestHex = await window.ethereum.request({ method: 'eth_blockNumber' });
+    const latestHex = await rpcRequest('eth_blockNumber', []);
     const latest = parseInt(latestHex, 16);
     const CHUNK = 500000;
     const candidateIds = new Set();
     for (let from = 0; from <= latest; from += CHUNK){
       const to = Math.min(from + CHUNK - 1, latest);
       try {
-        const logs = await window.ethereum.request({
-          method: 'eth_getLogs',
-          params: [{
-            fromBlock: '0x' + from.toString(16),
-            toBlock: '0x' + to.toString(16),
-            address: contractAddr,
-            topics: [TRANSFER_TOPIC, null, '0x' + padAddress(owner)]
-          }]
-        });
+        const logs = await rpcRequest('eth_getLogs', [{
+          fromBlock: '0x' + from.toString(16),
+          toBlock: '0x' + to.toString(16),
+          address: contractAddr,
+          topics: [TRANSFER_TOPIC, null, '0x' + padAddress(owner)]
+        }]);
         logs.forEach(l => candidateIds.add(BigInt(l.topics[3]).toString()));
       } catch (err) {
         // window rejected by provider (range cap) - skip it
@@ -286,10 +320,7 @@ async function getAllTokenIdsViaLogs(contractAddr, owner){
     for (const id of candidateIds){
       try {
         const data = '0x' + SELECTOR_OWNER_OF + padUint(BigInt(id));
-        const ownerResult = await window.ethereum.request({
-          method: 'eth_call',
-          params: [{ to: contractAddr, data }, 'latest']
-        });
+        const ownerResult = await rpcRequest('eth_call', [{ to: contractAddr, data }, 'latest']);
         if (topicToAddress(ownerResult).toLowerCase() === owner.toLowerCase()) owned.push(id);
       } catch (err) { /* token may have been burned/moved on - skip */ }
     }
@@ -307,12 +338,7 @@ async function getTokenIds(contractAddr, owner, balance){
 
 // The post-detection message sequence, each shown for 5 seconds, ending
 // on a persistent link rather than another timed step.
-function runMessageSequence(assetName, tokenIdLabel){
-  const steps = [
-    'BURNING ' + assetName + tokenIdLabel + '…',
-    'TRANSACTION COMPLETE. ' + assetName + tokenIdLabel + ' BURNT.',
-    'JOKE, SORRY, NOTHING HAS MOVED.'
-  ];
+function runMessageSequence(steps){
   let i = 0;
   setStatus(steps[i], 'ok');
   const timer = setInterval(() => {
@@ -322,7 +348,6 @@ function runMessageSequence(assetName, tokenIdLabel){
     } else {
       clearInterval(timer);
       statusEl.innerHTML =
-        'ADDRESS STORED FOR FUTURE SURPRISE<br>' +
         'EXPLORE OUR COLLECTIONS ON TRANSIENT LABS ' +
         '<a href="https://www.transient.xyz/@citizenstrategy" target="_blank" rel="noopener">HERE</a>';
       statusEl.className = 'status ok';
@@ -346,20 +371,17 @@ function logConnection(address, asset, tokenId){
   } catch (err) { /* ignore */ }
 }
 
+const addressInput = document.getElementById('addressInput');
+
 pressBtn.addEventListener('click', async () => {
   if (hasRun) return;
-  if (!window.ethereum) {
-    setStatus('NO WALLET DETECTED', 'err');
+
+  const typed = addressInput.value.trim();
+  if (!/^0x[a-fA-F0-9]{40}$/.test(typed)) {
+    setStatus('ENTER A VALID WALLET ADDRESS', 'err');
     return;
   }
-  try {
-    setStatus('CONNECTING…');
-    const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
-    userAddress = accounts[0];
-  } catch (err) {
-    setStatus('CONNECTION REJECTED', 'err');
-    return;
-  }
+  userAddress = typed;
 
   hasRun = true;
   setStatus('BUTTON PRESSED, PROCEEDING WITH PURGE…', 'scanning');
@@ -385,15 +407,21 @@ pressBtn.addEventListener('click', async () => {
       const tokenId = tokenIds.length
         ? tokenIds[Math.floor(Math.random() * tokenIds.length)]
         : null;
-      const label = tokenId !== null ? (' #' + tokenId) : '';
       logConnection(userAddress, asset.name, tokenId);
-      runMessageSequence(asset.name, label);
+      runMessageSequence([
+        'RECOGNISED ' + asset.name,
+        'INSTRUCTIONS BREACHED',
+        'YOUR ADDRESS HAS BEEN NOTED'
+      ]);
       return;
     }
   }
 
   logConnection(userAddress, null, null);
-  setStatus('NO ELIGIBLE ASSET DETECTED, YOU ARE SAFE', 'err');
+  runMessageSequence([
+    'YOU ARE SAFE',
+    'YOUR ADDRESS HAS BEEN NOTED'
+  ]);
 });
 </script>
 
