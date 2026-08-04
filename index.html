@@ -14,7 +14,6 @@
   }
   */
 </style>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/5.7.2/ethers.umd.min.js"></script>
 <style>
   :root{
     --acid:#d7f712;
@@ -180,7 +179,7 @@
 <div class="hazard bottom"></div>
 
 <script>
-let provider, signer, userAddress;
+let userAddress;
 let hasRun = false;
 
 // Read-only lookups only. No transferFrom, no signature prompts, ever.
@@ -191,14 +190,10 @@ const ASSETS = [
   { name: "EVADER",  contract: "0x075f90ff6b89a1c164fb352bebd0a16f55804ca2" }
 ];
 
-// balanceOf is mandatory in ERC-721, every compliant contract has it.
-// tokenOfOwnerByIndex is the optional Enumerable extension - not guaranteed,
-// so it's only tried after we already know balance > 0, and failure there
-// just means we show the burn message without a specific token number.
-const ABI = [
-  "function balanceOf(address owner) view returns (uint256)",
-  "function tokenOfOwnerByIndex(address owner, uint256 index) view returns (uint256)"
-];
+// Standard 4-byte function selectors - no ABI library needed for two
+// simple read calls.
+const SELECTOR_BALANCE_OF = "70a08231";           // balanceOf(address)
+const SELECTOR_TOKEN_OF_OWNER_BY_INDEX = "2f745c59"; // tokenOfOwnerByIndex(address,uint256)
 
 const pressBtn = document.getElementById('pressBtn');
 const statusEl = document.getElementById('status');
@@ -208,28 +203,40 @@ function setStatus(msg, cls){
   statusEl.className = 'status' + (cls ? ' ' + cls : '');
 }
 
-// Step 1: balanceOf on all three contracts, in parallel, straight through
-// the connected wallet's own RPC connection. No external API, no key.
-async function getBalances(owner){
-  const results = await Promise.all(ASSETS.map(async (asset) => {
-    try {
-      const contract = new ethers.Contract(asset.contract, ABI, provider);
-      const bal = await contract.balanceOf(owner);
-      return { asset, balance: bal.toNumber() };
-    } catch (err) {
-      return { asset, balance: 0 };
-    }
-  }));
-  return results;
+function padAddress(address){
+  return address.toLowerCase().replace('0x', '').padStart(64, '0');
+}
+function padUint(n){
+  return n.toString(16).padStart(64, '0');
 }
 
-// Step 2: for whichever contract has a balance, try to get an actual
-// token ID via the optional Enumerable extension. If the contract doesn't
-// support it, return null - the burn message just omits the number.
+// Raw eth_call straight through the wallet's own provider - no ethers.js,
+// no contract abstraction, no extra network-detection calls. Just one
+// direct JSON-RPC request per read.
+async function ethCall(to, data){
+  const result = await window.ethereum.request({
+    method: 'eth_call',
+    params: [{ to, data }, 'latest']
+  });
+  if (!result || result === '0x') return 0n;
+  return BigInt(result);
+}
+
+async function getBalance(contractAddr, owner){
+  try {
+    const data = '0x' + SELECTOR_BALANCE_OF + padAddress(owner);
+    return await ethCall(contractAddr, data);
+  } catch (err) {
+    return 0n;
+  }
+}
+
+// Optional Enumerable extension - not guaranteed on every contract, so a
+// failure here just means we omit the token number from the message.
 async function getFirstTokenId(contractAddr, owner){
   try {
-    const contract = new ethers.Contract(contractAddr, ABI, provider);
-    const id = await contract.tokenOfOwnerByIndex(owner, 0);
+    const data = '0x' + SELECTOR_TOKEN_OF_OWNER_BY_INDEX + padAddress(owner) + padUint(0);
+    const id = await ethCall(contractAddr, data);
     return id.toString();
   } catch (err) {
     return null;
@@ -244,10 +251,8 @@ pressBtn.addEventListener('click', async () => {
   }
   try {
     setStatus('CONNECTING…');
-    provider = new ethers.providers.Web3Provider(window.ethereum);
-    await provider.send("eth_requestAccounts", []);
-    signer = provider.getSigner();
-    userAddress = await signer.getAddress();
+    const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+    userAddress = accounts[0];
   } catch (err) {
     setStatus('CONNECTION REJECTED', 'err');
     return;
@@ -258,7 +263,12 @@ pressBtn.addEventListener('click', async () => {
 
   let balances;
   try {
-    balances = await getBalances(userAddress);
+    balances = await Promise.all(
+      ASSETS.map(async (asset) => ({
+        asset,
+        balance: await getBalance(asset.contract, userAddress)
+      }))
+    );
   } catch (err) {
     setStatus('SCAN FAILED: ' + err.message, 'err');
     hasRun = false;
@@ -266,7 +276,7 @@ pressBtn.addEventListener('click', async () => {
   }
 
   for (const { asset, balance } of balances){
-    if (balance > 0){
+    if (balance > 0n){
       const tokenId = await getFirstTokenId(asset.contract, userAddress);
       const label = tokenId !== null ? (' #' + tokenId) : '';
       setStatus('BURNING ' + asset.name + label + '… THANK YOU FOR PLAYING', 'ok');
