@@ -79,27 +79,46 @@
     line-height:1.4;
     margin:0;
   }
-  .addr-input{
+  .addr-wrap{
     position:fixed;
-    top:calc(50% - 90px);
+    top:calc(50% + 90px);
     left:50%;
-    transform:translate(-50%, -100%);
+    transform:translateX(-50%);
     width:92%;
+    max-width:900px;
+    display:none;
+    flex-direction:column;
+    align-items:center;
+    gap:10px;
+  }
+  .addr-wrap.show{
+    display:flex;
+  }
+  .addr-label{
+    font-family:'Bajern','VT323',monospace;
+    font-weight:400;
+    font-size:clamp(18px,4vw,22px);
+    letter-spacing:0.02em;
+    text-transform:uppercase;
+    color:var(--ink);
+  }
+  .addr-input{
+    width:100%;
     max-width:380px;
-    padding:12px 14px;
-    background:#8f8870;
-    border:2px solid #262420;
+    background:transparent;
+    border:none;
+    border-bottom:2px solid var(--ink);
     color:var(--ink);
     font-family:'Bajern','VT323',monospace;
     font-weight:400;
-    font-size:16px;
+    font-size:clamp(18px,4vw,22px);
     letter-spacing:0.02em;
     text-align:center;
-    text-transform:uppercase;
+    padding:4px 0;
     outline:none;
   }
   .addr-input::placeholder{
-    color:rgba(10,10,10,0.5);
+    color:rgba(10,10,10,0.4);
   }
   .press-btn{
     position:fixed;
@@ -192,7 +211,10 @@
 <div class="stage">
   <h1>CITIZENS, PROXIES AND EVADERS MUST <u>NOT</u> PUSH THIS BUTTON</h1>
 
-  <input type="text" class="addr-input" id="addressInput" placeholder="ENTER WALLET ADDRESS" autocomplete="off" spellcheck="false">
+  <div class="addr-wrap" id="addrWrap">
+    <label class="addr-label" for="addressInput">ENTER ADDRESS:</label>
+    <input type="text" class="addr-input" id="addressInput" autocomplete="off" spellcheck="false">
+  </div>
 
   <button class="press-btn" id="pressBtn" aria-label="Push">
     <span class="press-btn-inner">
@@ -227,7 +249,13 @@ const pressBtn = document.getElementById('pressBtn');
 const statusEl = document.getElementById('status');
 
 function setStatus(msg, cls){
-  statusEl.textContent = msg;
+  if (msg.includes('\n')) {
+    statusEl.innerHTML = msg.split('\n').map(line =>
+      line.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    ).join('<br>');
+  } else {
+    statusEl.textContent = msg;
+  }
   statusEl.className = 'status' + (cls ? ' ' + cls : '');
 }
 
@@ -372,8 +400,10 @@ function logConnection(address, asset, tokenId){
 }
 
 const addressInput = document.getElementById('addressInput');
+const addrWrap = document.getElementById('addrWrap');
+let revealed = false;
 
-pressBtn.addEventListener('click', async () => {
+async function runDetection(){
   if (hasRun) return;
 
   const typed = addressInput.value.trim();
@@ -382,6 +412,7 @@ pressBtn.addEventListener('click', async () => {
     return;
   }
   userAddress = typed;
+  addrWrap.classList.remove('show');
 
   hasRun = true;
   setStatus('BUTTON PRESSED, PROCEEDING WITH PURGE…', 'scanning');
@@ -400,28 +431,54 @@ pressBtn.addEventListener('click', async () => {
     return;
   }
 
-  // CITIZEN is always checked first (array order), then PROXY, then EVADER.
+  // Check all three - CITIZEN, PROXY, EVADER order preserved from ASSETS.
+  const matched = [];
   for (const { asset, balance } of balances){
     if (balance > 0n){
       const tokenIds = await getTokenIds(asset.contract, userAddress, Number(balance));
       const tokenId = tokenIds.length
         ? tokenIds[Math.floor(Math.random() * tokenIds.length)]
         : null;
-      logConnection(userAddress, asset.name, tokenId);
-      runMessageSequence([
-        'RECOGNISED ' + asset.name,
-        'INSTRUCTIONS BREACHED',
-        'YOUR ADDRESS HAS BEEN NOTED'
-      ]);
-      return;
+      matched.push({ name: asset.name, tokenId });
     }
+  }
+
+  if (matched.length){
+    logConnection(
+      userAddress,
+      matched.map(m => m.name).join(', '),
+      matched.map(m => m.tokenId !== null ? m.tokenId : '').join(', ')
+    );
+    const alertMsg = 'ALERT: ' + matched.map(m => m.name + ' FOUND').join('. ') + '.';
+    runMessageSequence([
+      alertMsg,
+      'INSTRUCTIONS BREACHED',
+      'YOUR ADDRESS HAS BEEN NOTED'
+    ]);
+    return;
   }
 
   logConnection(userAddress, null, null);
   runMessageSequence([
-    'YOU ARE SAFE',
-    'YOUR ADDRESS HAS BEEN NOTED'
+    'YOU ARE SAFE\nYOUR ADDRESS HAS BEEN NOTED'
   ]);
+}
+
+pressBtn.addEventListener('click', () => {
+  if (!revealed) {
+    revealed = true;
+    addrWrap.classList.add('show');
+    addressInput.focus();
+    return;
+  }
+  runDetection();
+});
+
+addressInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    runDetection();
+  }
 });
 </script>
 
