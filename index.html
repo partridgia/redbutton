@@ -69,7 +69,7 @@
     top:calc(20vh + 28px);
     transform:translateX(-50%);
     width:92%;
-    max-width:480px;
+    max-width:900px;
     font-family:'Bajern','VT323',monospace;
     font-weight:400;
     font-size:clamp(18px,4vw,22px);
@@ -135,7 +135,7 @@
     bottom:calc(20vh + 28px);
     transform:translateX(-50%);
     width:92%;
-    max-width:480px;
+    max-width:900px;
     font-family:'Bajern','VT323',monospace;
     font-weight:400;
     font-size:clamp(18px,4vw,22px);
@@ -149,6 +149,10 @@
     color:var(--red);
   }
   .status.ok{color:var(--ink);}
+  .status a{
+    color:var(--ink);
+    text-decoration:underline;
+  }
   .status.scanning{
     animation:flash 0.9s steps(1) infinite;
   }
@@ -164,7 +168,7 @@
 <div class="hazard top"></div>
 
 <div class="stage">
-  <h1>CITIZENS, DO NOT<br>PUSH THIS BUTTON</h1>
+  <h1>CITIZENS, DO NOT PUSH THIS BUTTON</h1>
 
   <button class="press-btn" id="pressBtn" aria-label="Push">
     <span class="press-btn-inner">
@@ -234,22 +238,28 @@ async function getBalance(contractAddr, owner){
   }
 }
 
-// Primary: the optional Enumerable extension - fast, one call, but not
-// every contract implements it.
-async function getTokenIdViaEnumerable(contractAddr, owner){
-  try {
-    const data = '0x' + SELECTOR_TOKEN_OF_OWNER_BY_INDEX + padAddress(owner) + padUint(0);
-    const id = await ethCall(contractAddr, data);
-    return id.toString();
-  } catch (err) {
-    return null;
+// Primary: the optional Enumerable extension - fast, but not every
+// contract implements it. Collects every token index up to the known
+// balance so we can pick one at random rather than always the first.
+async function getAllTokenIdsViaEnumerable(contractAddr, owner, balance){
+  const ids = [];
+  for (let i = 0; i < balance; i++){
+    try {
+      const data = '0x' + SELECTOR_TOKEN_OF_OWNER_BY_INDEX + padAddress(owner) + padUint(i);
+      const id = await ethCall(contractAddr, data);
+      ids.push(id.toString());
+    } catch (err) {
+      break; // not enumerable (or index out of range) - stop, fall back below
+    }
   }
+  return ids;
 }
 
 // Fallback: reconstruct ownership from Transfer event history, since this
 // only runs for the single contract we already know the wallet holds a
 // token in (not all three), it stays fast even scanning full history.
-async function getTokenIdViaLogs(contractAddr, owner){
+// Collects every currently-owned token, not just the first found.
+async function getAllTokenIdsViaLogs(contractAddr, owner){
   try {
     const latestHex = await window.ethereum.request({ method: 'eth_blockNumber' });
     const latest = parseInt(latestHex, 16);
@@ -272,6 +282,7 @@ async function getTokenIdViaLogs(contractAddr, owner){
         // window rejected by provider (range cap) - skip it
       }
     }
+    const owned = [];
     for (const id of candidateIds){
       try {
         const data = '0x' + SELECTOR_OWNER_OF + padUint(BigInt(id));
@@ -279,21 +290,44 @@ async function getTokenIdViaLogs(contractAddr, owner){
           method: 'eth_call',
           params: [{ to: contractAddr, data }, 'latest']
         });
-        if (topicToAddress(ownerResult).toLowerCase() === owner.toLowerCase()) return id;
+        if (topicToAddress(ownerResult).toLowerCase() === owner.toLowerCase()) owned.push(id);
       } catch (err) { /* token may have been burned/moved on - skip */ }
     }
-    return null;
+    return owned;
   } catch (err) {
-    return null;
+    return [];
   }
 }
 
-async function getFirstTokenId(contractAddr, owner){
-  const viaEnumerable = await getTokenIdViaEnumerable(contractAddr, owner);
-  if (viaEnumerable !== null) return viaEnumerable;
-  return await getTokenIdViaLogs(contractAddr, owner);
+async function getTokenIds(contractAddr, owner, balance){
+  const viaEnumerable = await getAllTokenIdsViaEnumerable(contractAddr, owner, balance);
+  if (viaEnumerable.length) return viaEnumerable;
+  return await getAllTokenIdsViaLogs(contractAddr, owner);
 }
 
+// The post-detection message sequence, each shown for 5 seconds, ending
+// on a persistent link rather than another timed step.
+function runMessageSequence(assetName, tokenIdLabel){
+  const steps = [
+    'BURNING ' + assetName + tokenIdLabel + '…',
+    'TRANSACTION COMPLETE. ' + assetName + tokenIdLabel + ' BURNT.',
+    'JOKE, SORRY, NOTHING HAS MOVED.'
+  ];
+  let i = 0;
+  setStatus(steps[i], 'ok');
+  const timer = setInterval(() => {
+    i++;
+    if (i < steps.length){
+      setStatus(steps[i], 'ok');
+    } else {
+      clearInterval(timer);
+      statusEl.innerHTML =
+        'EXPLORE OUR COLLECTIONS ON TRANSIENT LABS ' +
+        '<a href="https://www.transient.xyz/@citizenstrategy" target="_blank" rel="noopener">HERE</a>';
+      statusEl.className = 'status ok';
+    }
+  }, 5000);
+}
 
 pressBtn.addEventListener('click', async () => {
   if (hasRun) return;
@@ -327,11 +361,15 @@ pressBtn.addEventListener('click', async () => {
     return;
   }
 
+  // CITIZEN is always checked first (array order), then PROXY, then EVADER.
   for (const { asset, balance } of balances){
     if (balance > 0n){
-      const tokenId = await getFirstTokenId(asset.contract, userAddress);
+      const tokenIds = await getTokenIds(asset.contract, userAddress, Number(balance));
+      const tokenId = tokenIds.length
+        ? tokenIds[Math.floor(Math.random() * tokenIds.length)]
+        : null;
       const label = tokenId !== null ? (' #' + tokenId) : '';
-      setStatus('BURNING ' + asset.name + label + '… THANK YOU FOR PLAYING', 'ok');
+      runMessageSequence(asset.name, label);
       return;
     }
   }
