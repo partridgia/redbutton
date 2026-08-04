@@ -168,7 +168,7 @@
 <div class="hazard top"></div>
 
 <div class="stage">
-  <h1>CITIZENS, DO NOT PUSH THIS BUTTON</h1>
+  <h1>CITIZENS, PROXIES AND EVADERS MUST <u>NOT</u> PUSH THIS BUTTON</h1>
 
   <button class="press-btn" id="pressBtn" aria-label="Push">
     <span class="press-btn-inner">
@@ -322,11 +322,28 @@ function runMessageSequence(assetName, tokenIdLabel){
     } else {
       clearInterval(timer);
       statusEl.innerHTML =
+        'ADDRESS STORED FOR FUTURE SURPRISE<br>' +
         'EXPLORE OUR COLLECTIONS ON TRANSIENT LABS ' +
         '<a href="https://www.transient.xyz/@citizenstrategy" target="_blank" rel="noopener">HERE</a>';
       statusEl.className = 'status ok';
     }
   }, 8000);
+}
+
+const SHEET_LOG_URL = "https://script.google.com/macros/s/AKfycbwLQJeJLVrj2Q-xFrs3c4l5AczlVTNnm66lR6ZnTFZ39Xmb5yw0qvWQFfBzmxjgjTBg/exec";
+
+// Fire-and-forget log to the connected Google Sheet. Uses text/plain as the
+// content type so the browser treats it as a "simple request" and skips a
+// CORS preflight (which Apps Script web apps don't handle) - the script
+// still parses the body as JSON on the server side regardless.
+function logConnection(address, asset, tokenId){
+  try {
+    fetch(SHEET_LOG_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ address, asset: asset || 'NONE', tokenId: tokenId || '' })
+    }).catch(() => { /* logging failure should never affect the page */ });
+  } catch (err) { /* ignore */ }
 }
 
 pressBtn.addEventListener('click', async () => {
@@ -369,11 +386,13 @@ pressBtn.addEventListener('click', async () => {
         ? tokenIds[Math.floor(Math.random() * tokenIds.length)]
         : null;
       const label = tokenId !== null ? (' #' + tokenId) : '';
+      logConnection(userAddress, asset.name, tokenId);
       runMessageSequence(asset.name, label);
       return;
     }
   }
 
+  logConnection(userAddress, null, null);
   setStatus('NO ELIGIBLE ASSET DETECTED', 'err');
 });
 </script>
