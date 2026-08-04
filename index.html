@@ -226,6 +226,7 @@
 
 <div class="hazard bottom"></div>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/js-sha3/0.8.0/sha3.min.js"></script>
 <script>
 let userAddress;
 let hasRun = false;
@@ -284,6 +285,55 @@ async function rpcRequest(method, params){
   const data = await res.json();
   if (data.error) throw new Error(data.error.message || 'RPC error');
   return data.result;
+}
+
+// --- ENS resolution ---
+// ENS name -> address requires: 1) compute the namehash, 2) ask the ENS
+// registry which resolver handles that node, 3) ask that resolver for the
+// address. Namehash needs real Keccak-256 (not the browser's native SHA-3),
+// hence the small js-sha3 script tag above.
+const ENS_REGISTRY = "0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e";
+
+function hexToBytes(hex){
+  hex = hex.replace(/^0x/, '');
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++){
+    bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return bytes;
+}
+function bytesToHex(bytes){
+  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function namehash(name){
+  let node = new Uint8Array(32); // 32 zero bytes
+  if (name){
+    const labels = name.split('.');
+    for (let i = labels.length - 1; i >= 0; i--){
+      const labelHash = hexToBytes(keccak256(labels[i]));
+      const combined = new Uint8Array(64);
+      combined.set(node, 0);
+      combined.set(labelHash, 32);
+      node = hexToBytes(keccak256(combined));
+    }
+  }
+  return '0x' + bytesToHex(node);
+}
+
+async function resolveENS(name){
+  const node = namehash(name.toLowerCase());
+  const resolverData = '0x0178b8bf' + node.slice(2);
+  const resolverResult = await rpcRequest('eth_call', [{ to: ENS_REGISTRY, data: resolverData }, 'latest']);
+  const resolverAddr = '0x' + (resolverResult || '').slice(-40);
+  if (!resolverResult || BigInt(resolverAddr) === 0n) return null;
+
+  const addrData = '0x3b3b57de' + node.slice(2);
+  const addrResult = await rpcRequest('eth_call', [{ to: resolverAddr, data: addrData }, 'latest']);
+  if (!addrResult) return null;
+  const resolved = '0x' + addrResult.slice(-40);
+  if (BigInt(resolved) === 0n) return null;
+  return resolved;
 }
 
 // Direct eth_call via the public RPC - no wallet, no ethers.js, no
@@ -407,11 +457,24 @@ async function runDetection(){
   if (hasRun) return;
 
   const typed = addressInput.value.trim();
-  if (!/^0x[a-fA-F0-9]{40}$/.test(typed)) {
-    setStatus('ENTER A VALID WALLET ADDRESS', 'err');
+  let resolved = null;
+
+  if (/^0x[a-fA-F0-9]{40}$/.test(typed)) {
+    resolved = typed;
+  } else if (typed.includes('.')) {
+    setStatus('RESOLVING ENS NAME…', 'scanning');
+    try {
+      resolved = await resolveENS(typed);
+    } catch (err) {
+      resolved = null;
+    }
+  }
+
+  if (!resolved) {
+    setStatus('ENTER A VALID WALLET ADDRESS OR ENS NAME', 'err');
     return;
   }
-  userAddress = typed;
+  userAddress = resolved;
   addrWrap.classList.remove('show');
 
   hasRun = true;
